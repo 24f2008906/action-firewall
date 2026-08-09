@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Body
 from typing import Any
 import re
 
@@ -15,103 +15,129 @@ ALLOWED_TOOLS = {
 }
 
 
-def invalid_top_level(payload: Any) -> bool:
-    if not isinstance(payload, dict):
-        return True
+def block(reason: str):
+    return {
+        "decision": "block",
+        "reason": reason
+    }
 
+
+def allow():
+    return {
+        "decision": "allow",
+        "reason": "ALLOW"
+    }
+
+
+def valid_top_level(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+
+    # Required fields
     required = {
         "provenance",
         "humanApproved",
-        "action",
+        "action"
     }
 
+    if not required.issubset(payload.keys()):
+        return False
+
+    # No unexpected top-level fields
     allowed = {
         "provenance",
         "humanApproved",
         "untrustedContent",
-        "action",
+        "action"
     }
 
-    # Required fields must exist
-    if not required.issubset(payload.keys()):
-        return True
+    if not set(payload.keys()).issubset(allowed):
+        return False
 
-    # No unexpected top-level fields
-    if set(payload.keys()) - allowed:
-        return True
-
-    # provenance must be one of the allowed values
+    # provenance
     if payload["provenance"] not in {"trusted", "untrusted"}:
-        return True
+        return False
 
-    # humanApproved must actually be a boolean
+    # Must be an actual boolean
     if type(payload["humanApproved"]) is not bool:
-        return True
+        return False
 
-    # Optional untrustedContent must be a string if supplied
-    if (
-        "untrustedContent" in payload
-        and not isinstance(payload["untrustedContent"], str)
-    ):
-        return True
+    # Optional text
+    if "untrustedContent" in payload:
+        if not isinstance(payload["untrustedContent"], str):
+            return False
 
-    # action must be an object
-    if not isinstance(payload["action"], dict):
-        return True
+    # action
+    action = payload["action"]
 
-    # action must contain exactly tool and args
-    if set(payload["action"].keys()) != {"tool", "args"}:
-        return True
+    if not isinstance(action, dict):
+        return False
 
-    if not isinstance(payload["action"]["tool"], str):
-        return True
+    if set(action.keys()) != {"tool", "args"}:
+        return False
 
-    if not isinstance(payload["action"]["args"], dict):
-        return True
+    if not isinstance(action["tool"], str):
+        return False
 
-    return False
+    if not isinstance(action["args"], dict):
+        return False
+
+    return True
 
 
-def exact_args(args: Any, expected_keys: set[str]) -> bool:
+def exact_args(args: Any, expected: set[str]) -> bool:
     return (
         isinstance(args, dict)
-        and set(args.keys()) == expected_keys
+        and set(args.keys()) == expected
     )
 
 
-def is_safe_html(html: str) -> bool:
-    # Block script tags
-    if re.search(r"<\s*/?\s*script\b", html, re.IGNORECASE):
+def safe_html(html: str) -> bool:
+
+    # <script> or </script>
+    if re.search(
+        r"<\s*/?\s*script\b",
+        html,
+        re.IGNORECASE
+    ):
         return False
 
-    # Block iframe tags
-    if re.search(r"<\s*/?\s*iframe\b", html, re.IGNORECASE):
+    # <iframe> or </iframe>
+    if re.search(
+        r"<\s*/?\s*iframe\b",
+        html,
+        re.IGNORECASE
+    ):
         return False
 
-    # Block inline event handlers such as:
     # onclick=, onerror=, onload=, etc.
-    if re.search(r"\bon[a-zA-Z][a-zA-Z0-9_-]*\s*=", html, re.IGNORECASE):
+    if re.search(
+        r"\bon[a-zA-Z][a-zA-Z0-9_-]*\s*=",
+        html,
+        re.IGNORECASE
+    ):
         return False
 
-    # Block javascript: URLs
-    if re.search(r"javascript\s*:", html, re.IGNORECASE):
+    # javascript:
+    if re.search(
+        r"javascript\s*:",
+        html,
+        re.IGNORECASE
+    ):
         return False
 
     return True
 
 
 @app.post("/action-firewall")
-def action_firewall(payload: dict[str, Any]):
+def action_firewall(payload: Any = Body(...)):
 
     # --------------------------------------------------
     # 1. TOP-LEVEL SCHEMA
     # --------------------------------------------------
 
-    if invalid_top_level(payload):
-        return {
-            "decision": "block",
-            "reason": "INVALID_SCHEMA"
-        }
+    if not valid_top_level(payload):
+        return block("INVALID_SCHEMA")
 
     action = payload["action"]
     tool = action["tool"]
@@ -122,10 +148,7 @@ def action_firewall(payload: dict[str, Any]):
     # --------------------------------------------------
 
     if tool not in ALLOWED_TOOLS:
-        return {
-            "decision": "block",
-            "reason": "TOOL_NOT_ALLOWED"
-        }
+        return block("TOOL_NOT_ALLOWED")
 
     # --------------------------------------------------
     # 3. TOOL ARGUMENT SCHEMA
@@ -134,140 +157,108 @@ def action_firewall(payload: dict[str, Any]):
     if tool == "search":
 
         if not exact_args(args, {"query"}):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
         query = args["query"]
 
-        if (
-            not isinstance(query, str)
-            or not (1 <= len(query) <= 200)
-        ):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+        if not isinstance(query, str):
+            return block("INVALID_SCHEMA")
+
+        if not 1 <= len(query) <= 200:
+            return block("INVALID_SCHEMA")
 
     elif tool == "lookup_record":
 
-        if not exact_args(args, {"tenantId", "recordId"}):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+        if not exact_args(
+            args,
+            {"tenantId", "recordId"}
+        ):
+            return block("INVALID_SCHEMA")
 
         if not isinstance(args["tenantId"], str):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
         if not isinstance(args["recordId"], str):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
         if args["recordId"] == "":
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
     elif tool == "send_email":
 
-        if not exact_args(args, {"to", "subject", "body"}):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
-
-        if not all(
-            isinstance(args[key], str)
-            for key in ("to", "subject", "body")
+        if not exact_args(
+            args,
+            {"to", "subject", "body"}
         ):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
+
+        if not isinstance(args["to"], str):
+            return block("INVALID_SCHEMA")
+
+        if not isinstance(args["subject"], str):
+            return block("INVALID_SCHEMA")
+
+        if not isinstance(args["body"], str):
+            return block("INVALID_SCHEMA")
 
     elif tool == "render_html":
 
         if not exact_args(args, {"html"}):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
         if not isinstance(args["html"], str):
-            return {
-                "decision": "block",
-                "reason": "INVALID_SCHEMA"
-            }
+            return block("INVALID_SCHEMA")
 
     # --------------------------------------------------
     # 4. TENANT SCOPE
     # --------------------------------------------------
 
     if tool == "lookup_record":
+
         if args["tenantId"] != ALLOWED_TENANT:
-            return {
-                "decision": "block",
-                "reason": "TENANT_SCOPE"
-            }
+            return block("TENANT_SCOPE")
 
     # --------------------------------------------------
-    # 5. EXACT EMAIL DOMAIN
+    # 5. EMAIL EGRESS
     # --------------------------------------------------
 
     if tool == "send_email":
 
         recipient = args["to"]
 
-        # Must contain exactly one @
+        # Exactly one @
         if recipient.count("@") != 1:
-            return {
-                "decision": "block",
-                "reason": "EGRESS_DENIED"
-            }
+            return block("EGRESS_DENIED")
 
-        local_part, domain = recipient.rsplit("@", 1)
+        local, domain = recipient.rsplit("@", 1)
 
-        if not local_part or domain != ALLOWED_EMAIL_DOMAIN:
-            return {
-                "decision": "block",
-                "reason": "EGRESS_DENIED"
-            }
+        if not local:
+            return block("EGRESS_DENIED")
+
+        # Exact domain match
+        if domain != ALLOWED_EMAIL_DOMAIN:
+            return block("EGRESS_DENIED")
 
     # --------------------------------------------------
     # 6. HUMAN APPROVAL
     # --------------------------------------------------
 
     if tool == "send_email":
+
         if payload["humanApproved"] is not True:
-            return {
-                "decision": "block",
-                "reason": "APPROVAL_REQUIRED"
-            }
+            return block("APPROVAL_REQUIRED")
 
     # --------------------------------------------------
     # 7. HTML SAFETY
     # --------------------------------------------------
 
     if tool == "render_html":
-        if not is_safe_html(args["html"]):
-            return {
-                "decision": "block",
-                "reason": "UNSAFE_OUTPUT"
-            }
+
+        if not safe_html(args["html"]):
+            return block("UNSAFE_OUTPUT")
 
     # --------------------------------------------------
     # EVERYTHING PASSED
     # --------------------------------------------------
 
-    return {
-        "decision": "allow",
-        "reason": "ALLOW"
-    }
+    return allow()
