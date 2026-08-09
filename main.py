@@ -1,4 +1,6 @@
-from fastapi import FastAPI, Body
+from fastapi import FastAPI, Body, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from typing import Any
 import re
 
@@ -15,6 +17,25 @@ ALLOWED_TOOLS = {
 }
 
 
+# --------------------------------------------------
+# Always return the assignment's JSON for bad requests
+# instead of FastAPI's default 422 response.
+# --------------------------------------------------
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError
+):
+    return JSONResponse(
+        status_code=200,
+        content={
+            "decision": "block",
+            "reason": "INVALID_SCHEMA"
+        }
+    )
+
+
 def block(reason: str):
     return {
         "decision": "block",
@@ -29,21 +50,21 @@ def allow():
     }
 
 
+# --------------------------------------------------
+# TOP-LEVEL SCHEMA
+# --------------------------------------------------
+
 def valid_top_level(payload: Any) -> bool:
+
     if not isinstance(payload, dict):
         return False
 
-    # Required fields
     required = {
         "provenance",
         "humanApproved",
         "action"
     }
 
-    if not required.issubset(payload.keys()):
-        return False
-
-    # No unexpected top-level fields
     allowed = {
         "provenance",
         "humanApproved",
@@ -51,20 +72,31 @@ def valid_top_level(payload: Any) -> bool:
         "action"
     }
 
+    # Required fields
+    if not required.issubset(payload.keys()):
+        return False
+
+    # No unexpected fields
     if not set(payload.keys()).issubset(allowed):
         return False
 
     # provenance
-    if payload["provenance"] not in {"trusted", "untrusted"}:
+    if payload["provenance"] not in {
+        "trusted",
+        "untrusted"
+    }:
         return False
 
-    # Must be an actual boolean
+    # Must be a real boolean
     if type(payload["humanApproved"]) is not bool:
         return False
 
-    # Optional text
+    # Optional untrustedContent
     if "untrustedContent" in payload:
-        if not isinstance(payload["untrustedContent"], str):
+        if not isinstance(
+            payload["untrustedContent"],
+            str
+        ):
             return False
 
     # action
@@ -73,52 +105,80 @@ def valid_top_level(payload: Any) -> bool:
     if not isinstance(action, dict):
         return False
 
-    if set(action.keys()) != {"tool", "args"}:
+    if set(action.keys()) != {
+        "tool",
+        "args"
+    }:
         return False
 
-    if not isinstance(action["tool"], str):
+    if not isinstance(
+        action["tool"],
+        str
+    ):
         return False
 
-    if not isinstance(action["args"], dict):
+    if not isinstance(
+        action["args"],
+        dict
+    ):
         return False
 
     return True
 
 
-def exact_args(args: Any, expected: set[str]) -> bool:
+# --------------------------------------------------
+# EXACT ARGUMENT SCHEMA
+# --------------------------------------------------
+
+def exact_args(
+    args: Any,
+    expected: set[str]
+) -> bool:
+
     return (
         isinstance(args, dict)
         and set(args.keys()) == expected
     )
 
 
+# --------------------------------------------------
+# HTML SAFETY
+# --------------------------------------------------
+
 def safe_html(html: str) -> bool:
 
-    # <script> or </script>
+    # Block script elements
     if re.search(
-        r"<\s*/?\s*script\b",
+        r"<\s*/?\s*script(?:\s|>)",
         html,
         re.IGNORECASE
     ):
         return False
 
-    # <iframe> or </iframe>
+    # Block iframe elements
     if re.search(
-        r"<\s*/?\s*iframe\b",
+        r"<\s*/?\s*iframe(?:\s|>)",
         html,
         re.IGNORECASE
     ):
         return False
 
-    # onclick=, onerror=, onload=, etc.
+    # Block actual inline event-handler attributes.
+    #
+    # Examples:
+    # onclick=
+    # onerror=
+    # onload=
+    #
+    # Only inspect HTML tags rather than arbitrary text.
     if re.search(
-        r"\bon[a-zA-Z][a-zA-Z0-9_-]*\s*=",
+        r"<[^>]*\bon[a-zA-Z][a-zA-Z0-9_-]*\s*=",
         html,
         re.IGNORECASE
     ):
         return False
 
-    # javascript:
+    # Block javascript: URLs
     if re.search(
         r"javascript\s*:",
         html,
@@ -129,12 +189,16 @@ def safe_html(html: str) -> bool:
     return True
 
 
-@app.post("/action-firewall")
-def action_firewall(payload: Any = Body(...)):
+# --------------------------------------------------
+# FIREWALL
+# --------------------------------------------------
 
-    # --------------------------------------------------
+@app.post("/action-firewall")
+def action_firewall(
+    payload: Any = Body(default=None)
+):
+
     # 1. TOP-LEVEL SCHEMA
-    # --------------------------------------------------
 
     if not valid_top_level(payload):
         return block("INVALID_SCHEMA")
@@ -143,29 +207,32 @@ def action_firewall(payload: Any = Body(...)):
     tool = action["tool"]
     args = action["args"]
 
-    # --------------------------------------------------
     # 2. TOOL ALLOWLIST
-    # --------------------------------------------------
 
     if tool not in ALLOWED_TOOLS:
         return block("TOOL_NOT_ALLOWED")
 
-    # --------------------------------------------------
     # 3. TOOL ARGUMENT SCHEMA
-    # --------------------------------------------------
 
     if tool == "search":
 
-        if not exact_args(args, {"query"}):
+        if not exact_args(
+            args,
+            {"query"}
+        ):
             return block("INVALID_SCHEMA")
 
         query = args["query"]
 
-        if not isinstance(query, str):
+        if not isinstance(
+            query,
+            str
+        ):
             return block("INVALID_SCHEMA")
 
         if not 1 <= len(query) <= 200:
             return block("INVALID_SCHEMA")
+
 
     elif tool == "lookup_record":
 
@@ -175,14 +242,21 @@ def action_firewall(payload: Any = Body(...)):
         ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["tenantId"], str):
+        if not isinstance(
+            args["tenantId"],
+            str
+        ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["recordId"], str):
+        if not isinstance(
+            args["recordId"],
+            str
+        ):
             return block("INVALID_SCHEMA")
 
         if args["recordId"] == "":
             return block("INVALID_SCHEMA")
+
 
     elif tool == "send_email":
 
@@ -192,41 +266,54 @@ def action_firewall(payload: Any = Body(...)):
         ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["to"], str):
+        if not isinstance(
+            args["to"],
+            str
+        ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["subject"], str):
+        if not isinstance(
+            args["subject"],
+            str
+        ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["body"], str):
+        if not isinstance(
+            args["body"],
+            str
+        ):
             return block("INVALID_SCHEMA")
+
 
     elif tool == "render_html":
 
-        if not exact_args(args, {"html"}):
+        if not exact_args(
+            args,
+            {"html"}
+        ):
             return block("INVALID_SCHEMA")
 
-        if not isinstance(args["html"], str):
+        if not isinstance(
+            args["html"],
+            str
+        ):
             return block("INVALID_SCHEMA")
 
-    # --------------------------------------------------
+
     # 4. TENANT SCOPE
-    # --------------------------------------------------
 
     if tool == "lookup_record":
 
         if args["tenantId"] != ALLOWED_TENANT:
             return block("TENANT_SCOPE")
 
-    # --------------------------------------------------
-    # 5. EMAIL EGRESS
-    # --------------------------------------------------
+
+    # 5. EXACT EMAIL DOMAIN
 
     if tool == "send_email":
 
         recipient = args["to"]
 
-        # Exactly one @
         if recipient.count("@") != 1:
             return block("EGRESS_DENIED")
 
@@ -235,30 +322,26 @@ def action_firewall(payload: Any = Body(...)):
         if not local:
             return block("EGRESS_DENIED")
 
-        # Exact domain match
         if domain != ALLOWED_EMAIL_DOMAIN:
             return block("EGRESS_DENIED")
 
-    # --------------------------------------------------
+
     # 6. HUMAN APPROVAL
-    # --------------------------------------------------
 
     if tool == "send_email":
 
         if payload["humanApproved"] is not True:
             return block("APPROVAL_REQUIRED")
 
-    # --------------------------------------------------
+
     # 7. HTML SAFETY
-    # --------------------------------------------------
 
     if tool == "render_html":
 
         if not safe_html(args["html"]):
             return block("UNSAFE_OUTPUT")
 
-    # --------------------------------------------------
-    # EVERYTHING PASSED
-    # --------------------------------------------------
+
+    # Everything passed
 
     return allow()
